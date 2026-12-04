@@ -334,7 +334,7 @@ def extreme_positions(freeze_times_h: Sequence, final_T_core: Sequence[float]) -
 # one colour per quantity; dashed = without boost, solid = with boost
 SERIES_COLORS = {"core": "#d7263d", "surface": "#f28e2b", "supply": "#1f77b4", "return": "#17becf",
                  "SST": "#2ca02c", "SST_boost": ACCENT, "coil": "#1f77b4", "boost_coil": ACCENT,
-                 "pallet": "#d7263d", "fan": "#f28e2b", "fan_boost": "#f7c548", "total": "#2b3a4a",
+                 "pallet": "#d7263d", "fan": "#f28e2b", "fan_boost": "#f7c548", "total": "#2b3a4a", "lsc": "#17a589",
                  "main_out": "#0b3c8c", "boost_out": "#a58bff"}
 RUN_DASH = {False: "dash", True: "solid"}
 RUN_NAME = {False: "no boost", True: "boost"}
@@ -403,19 +403,24 @@ def cooling_bands(C) -> dict:
     """Stacked cooling bands [kW] that add up to the total coil load: fan heat of the main and boost
     coils' own fans, then the rest (= pallet load) split between the main and boost coils in proportion
     to their coil loads. Fan heat mixes into the supply air and comes back to both coils, so each coil's
-    raw load includes part of every fan's heat; stacking raw loads on top of fan heat would count it twice."""
+    raw load includes part of every fan's heat; stacking raw loads on top of fan heat would count it twice.
+    Liquid subcooling is part of the main coil's capacity: its band is the LSC power itself, taken out of
+    the main coil's band (never more than that band)."""
     Q = C.Q_coil_kW.to_numpy(float)
     fan = C.fan_kW.to_numpy(float)
     fan_boost = C.fan_boost_kW.to_numpy(float) if "fan_boost_kW" in C else np.zeros_like(fan)
     net = np.clip(Q - fan, 0.0, None)
     share = np.divide(C.Q_boost_kW.to_numpy(float), Q, out=np.zeros_like(Q), where=Q > 0)
-    return {"fan_main": fan - fan_boost, "fan_boost": fan_boost, "main": net * (1.0 - share), "boost": net * share}
+    main = net * (1.0 - share)
+    lsc = np.minimum(C.Q_lsc_kW.to_numpy(float), main) if "Q_lsc_kW" in C else np.zeros_like(main)
+    return {"fan_main": fan - fan_boost, "fan_boost": fan_boost, "main": main - lsc, "lsc": lsc,
+            "boost": net * share}
 
 
 def cooling_figure(off, on, cv: Callable, ul: Callable, height: int = 400,
                    design_kW: float | None = None) -> go.Figure:
-    """Stacked areas for the boost run (main coil fans, boost coil fans, main coil, boost coil, bottom to
-    top); the run without boost as a dashed total-coil-load line."""
+    """Stacked areas for the boost run (main coil fans, boost coil fans, main coil, LSC, boost coil, bottom
+    to top); the run without boost as a dashed total-coil-load line. Bands that stay zero are left out."""
     fig = go.Figure()
     if on is not None:
         C = on.cell
@@ -423,7 +428,10 @@ def cooling_figure(off, on, cv: Callable, ul: Callable, height: int = 400,
         for key, label, color in (("fan_main", "Main coil fans", SERIES_COLORS["fan"]),
                                   ("fan_boost", "Boost coil fans", SERIES_COLORS["fan_boost"]),
                                   ("main", "Main coil", SERIES_COLORS["coil"]),
+                                  ("lsc", "LSC", SERIES_COLORS["lsc"]),
                                   ("boost", "Boost coil", SERIES_COLORS["boost_coil"])):
+            if key in ("fan_boost", "lsc", "boost") and not np.any(bands[key] > 0):
+                continue
             fig.add_trace(go.Scatter(x=C.time_h, y=cv("power", bands[key]), name=f"{label} · boost",
                                      legendgroup=key, stackgroup="boost", mode="lines",
                                      line=dict(color=color, width=0.5), fillcolor=_alpha(color, 0.55)))

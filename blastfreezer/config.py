@@ -135,6 +135,7 @@ class Cooling:
     ref_Q_design: float = 32 * TON         # W, refrigeration capacity at design SST
     ref_SST_design: float = _F(-30.0)      # degC
     refrigerant: str = "NH3"
+    T_liquid_feed: float = -5.0            # degC, liquid entering the expansion valve (flash gas at expansion)
     SST_max: float = _F(-20.0)             # degC, plant holds suction at or below this
     T_supply_setpoint: float = _F(-30.0)   # degC, air leaving the main coil (after its fans) is held at or above this
     fixed_supply_T: float | None = None    # degC; if set, bypasses the coil (verification/comparison)
@@ -175,8 +176,10 @@ class Boost:
     ref_Q_design: float = 32 * TON
     ref_SST_design: float = _F(-30.0)
     refrigerant: str = "NH3"
+    T_liquid_feed: float = -5.0            # degC, liquid entering the boost expansion valve
     SST_max: float = _F(-20.0)
     T_supply_setpoint: float = _F(-30.0)   # degC, air leaving the boost coil (after its fans)
+    enabled: bool = True                   # part of the "with boost" run
     off_mode: str = "never"
     off_time_h: float = 8.0
     off_core_T: float = -5.0
@@ -192,6 +195,22 @@ class Boost:
     @property
     def T_air_reference(self) -> float:
         return self.coil_T_supply_design
+
+
+@dataclass
+class LSC:
+    """Liquid subcooling on the main coil's refrigeration system: the feed liquid is cooled toward
+    T_target (by an outside heat sink, up to P_max) before the expansion valve, so less of it flashes
+    and the same compressor flow carries more cooling. It runs only while the main compressor is
+    flow-limited and is trimmed to hold the main coil's supply setpoint. Shutoff as for the boost coil.
+    """
+
+    enabled: bool = False                  # part of the "with boost" run
+    T_target: float = -30.0                # degC, liquid leaving the subcooler
+    P_max: float = 10 * TON                # W thermal
+    off_mode: str = "never"
+    off_time_h: float = 8.0
+    off_core_T: float = -5.0
 
 
 CELL_FACES = ("bottom", "top", "front", "back", "left", "right")
@@ -231,6 +250,7 @@ class Scenario:
     sim: SimSettings = field(default_factory=SimSettings)
     cooling: Cooling = field(default_factory=Cooling)
     boost: Boost = field(default_factory=Boost)
+    lsc: LSC = field(default_factory=LSC)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -250,4 +270,5 @@ class Scenario:
             sim=make(SimSettings, "sim"),
             cooling=make(Cooling, "cooling"),
             boost=make(Boost, "boost"),
+            lsc=make(LSC, "lsc"),
         )

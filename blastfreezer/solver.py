@@ -10,8 +10,8 @@ import pandas as pd
 from .cell import Cell
 from .config import Scenario
 
-CELL_COLUMNS = ["time_h", "T_supply", "T_return", "Q_cell_kW", "Q_coil_kW", "Q_main_kW", "Q_boost_kW", "fan_kW",
-                "fan_main_kW", "fan_boost_kW",
+CELL_COLUMNS = ["time_h", "T_supply", "T_return", "Q_cell_kW", "Q_coil_kW", "Q_main_kW", "Q_boost_kW", "Q_lsc_kW",
+                "fan_kW", "fan_main_kW", "fan_boost_kW", "lsc_on", "x_flash", "x_flash_boost",
                 "SST", "SST_boost", "T_coil_out", "T_boost_out", "T_main_supply", "T_boost_supply", "flow_m3s", "boost_on", "limit", "limit_boost",
                 "T_core_warmest", "n_frozen_positions"]
 PALLET_COLUMNS = ["time_h", "position", "T_core", "T_surface", "T_mean", "T_air_in", "T_air_out",
@@ -27,9 +27,10 @@ class Result:
     info: dict
 
 
-def simulate(s: Scenario, boost: bool = False) -> Result:
-    """One blast. boost=True runs the boost coil from s.boost alongside the main coil."""
-    cell = Cell(s, boost=boost)
+def simulate(s: Scenario, boost: bool = False, lsc: bool = False) -> Result:
+    """One blast. boost=True runs the boost coil from s.boost alongside the main coil; lsc=True adds the
+    liquid subcooling from s.lsc to the main coil's refrigeration system."""
+    cell = Cell(s, boost=boost, lsc=lsc)
     lane = cell.lanes[0]
     dt = min(s.sim.dt_max, cell.dt_stable)
     t_max = s.sim.t_max_hours * 3600.0
@@ -51,8 +52,10 @@ def simulate(s: Scenario, boost: bool = False) -> Result:
         flow = sum(c.C_air for c in bal.coils) / s.air.cp if bal.coils else cell.m_dot_total
         cell_rows.append((th, bal.T_supply, cell.T_air_out, cell.Q / 1000.0, bal.Q / 1000.0,
                           (main.Q if main else bal.Q) / 1000.0, (bst.Q if bst else 0.0) / 1000.0,
+                          (main.Q_lsc if main else 0.0) / 1000.0,
                           bal.Q_fan / 1000.0, (main.Q_fan if main else 0.0) / 1000.0,
-                          (bst.Q_fan if bst else 0.0) / 1000.0, bal.SST, bst.SST if bst else nan, bal.T_coil_out,
+                          (bst.Q_fan if bst else 0.0) / 1000.0, cell.lsc_on, main.x_flash if main else nan,
+                          bst.x_flash if bst else nan, bal.SST, bst.SST if bst else nan, bal.T_coil_out,
                           bst.T_out if bst else nan, main.T_supply if main else bal.T_supply,
                           bst.T_supply if bst else nan, flow * s.cooling.airflow / cell.m_main,
                           bst is not None, bal.limited, bst.limited if bst else "",
@@ -95,6 +98,8 @@ def simulate(s: Scenario, boost: bool = False) -> Result:
         # boost
         "boost": cell.boost_enabled,
         "boost_off_h": None if cell.t_boost_off is None else cell.t_boost_off / 3600.0,
+        "lsc": cell.lsc_enabled,
+        "lsc_off_h": None if cell.t_lsc_off is None else cell.t_lsc_off / 3600.0,
         # numerics
         "dt_s": dt, "dt_stable_s": cell.dt_stable, "n_steps": i, "n_nodes": p0.grid.n,
         "dx_mm": p0.grid.dx * 1000.0,
@@ -119,11 +124,13 @@ def _cooling_info(cell: Cell, s: Scenario) -> dict:
         "coil_design_flow_m3s": coil.design_C_air / s.air.cp / air_density(coil.T_supply_design),
         "coil_eps": coil.effectiveness(cell.main_unit.C_air),
         "ref_displacement_m3s": ref.displacement,
+        "ref_flash_design": float(ref.flash_quality(ref.SST_design)),
         "ref_capacity_at_coil_SST_kW": float(ref.capacity(coil.SST_design)) / 1000.0,
         "design_return_SST": bal.SST, "design_return_T_supply": bal.T_supply,
         "design_return_Q_kW": bal.Q / 1000.0,
         **({"boost_UA_W_K": cell.boost_coil.UA, "boost_LMTD": cell.boost_coil.LMTD,
-            "boost_eps": cell.boost_unit.eps, "boost_displacement_m3s": cell.boost_ref.displacement}
+            "boost_eps": cell.boost_unit.eps, "boost_displacement_m3s": cell.boost_ref.displacement,
+            "boost_flash_design": float(cell.boost_ref.flash_quality(cell.boost_ref.SST_design))}
            if cell.boost_enabled else {}),
     }
 
@@ -155,9 +162,17 @@ def summarize(r: Result, s: Scenario) -> dict:
         "avg_coil_kW": _average_kW(C, "Q_coil_kW"),
         "avg_main_kW": _average_kW(C, "Q_main_kW"),
         "avg_boost_kW": _average_kW(C, "Q_boost_kW"),
+        "lsc_off_h": r.info.get("lsc_off_h"),
+        "avg_lsc_kW": _average_kW(C, "Q_lsc_kW"),
+        "peak_lsc_kW": float(C["Q_lsc_kW"].max()),
+        "lsc_energy_kWh": float(np.trapezoid(C["Q_lsc_kW"].to_numpy(float), C["time_h"].to_numpy(float))),
     }
 
 
 def simulate_pair(s: Scenario) -> tuple[Result, Result]:
-    """(without boost, with boost): the same scenario run twice to show what the boost buys."""
-    return simulate(s, boost=False), simulate(s, boost=True)
+    """(without boost, with boost): the same scenario run twice to show what the boost buys. "With boost"
+    runs every option that is enabled (boost coil: s.boost.enabled, liquid subcooling: s.lsc.enabled)."""
+    off = simulate(s)
+    if not (s.boost.enabled or s.lsc.enabled):
+        return off, off
+    return off, simulate(s, boost=s.boost.enabled, lsc=s.lsc.enabled)

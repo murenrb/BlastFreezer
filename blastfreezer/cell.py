@@ -14,7 +14,8 @@ flows.
 Supply air comes from the coil / refrigeration balance (refrigeration.py),
 re-solved every time step. With the boost coil running, its airflow is added to
 every lane and its outlet mixes with the main coil's; when it switches off the
-lanes drop back to the main airflow.
+lanes drop back to the main airflow. Liquid subcooling (LSC) adds capacity to the
+main coil's refrigeration system until it switches off; it changes no airflow.
 
 Spacers: if the flow runs along the spacer channels, the surface HTC is used
 as given. If it runs across them (vertical flow, or horizontal flow across
@@ -28,7 +29,7 @@ from dataclasses import dataclass
 
 from .config import Scenario
 from .pallet import Pallet, air_density
-from .refrigeration import Balance, Coil, CoilUnit, RefSystem, solve_parallel
+from .refrigeration import Balance, Coil, CoilUnit, RefSystem, Subcooler, solve_parallel
 
 # face -> (axis, axis label)
 FACE_AXIS = {"bottom": "height", "top": "height", "front": "depth", "back": "depth",
@@ -129,11 +130,12 @@ class Cell:
     runs) is solved for SST and supply air; then every lane is stepped with that
     supply air.
 
-    boost=True includes the boost coil from s.boost; it starts on and switches off
-    for good per s.boost.off_mode, checked at the start of every step.
+    boost=True includes the boost coil from s.boost; lsc=True the liquid subcooling from
+    s.lsc on the main coil. Each starts on and switches off for good per its off_mode,
+    checked at the start of every step.
     """
 
-    def __init__(self, s: Scenario, boost: bool = False):
+    def __init__(self, s: Scenario, boost: bool = False, lsc: bool = False):
         self.s = s
         self.path = air_path(s)
         self.lanes = [Lane(s, self.path, multiplicity=self.path.n_lanes)]
@@ -145,16 +147,23 @@ class Cell:
         self.boost_on = self.boost_enabled
         self.t_boost_off = None                       # s, when the boost switched off
         self.m_boost = air_density(s.boost.T_air_reference) * s.boost.airflow if self.boost_enabled else 0.0
+        self.lsc_enabled = lsc and not self.fixed
+        self.lsc_on = self.lsc_enabled
+        self.t_lsc_off = None                         # s, when LSC switched off
         if not self.fixed:
             self.coil = Coil(c.coil_Q_design, c.coil_T_supply_design, c.coil_T_return_design, c.coil_SST_design)
-            self.ref = RefSystem(c.ref_Q_design, c.ref_SST_design, c.refrigerant)
+            self.ref = RefSystem(c.ref_Q_design, c.ref_SST_design, c.refrigerant, c.T_liquid_feed)
             self.main_unit = CoilUnit(self.coil, self.ref, self.m_main * s.air.cp, c.fan_power, c.SST_max, "main",
                                       T_set=c.T_supply_setpoint)
+        if self.lsc_enabled:
+            self.main_unit_lsc = CoilUnit(self.coil, self.ref, self.m_main * s.air.cp, c.fan_power, c.SST_max,
+                                          "main", T_set=c.T_supply_setpoint,
+                                          lsc=Subcooler(s.lsc.T_target, s.lsc.P_max))
         if self.boost_enabled:
             b = s.boost
             self.boost_coil = Coil(b.coil_Q_design, b.coil_T_supply_design, b.coil_T_return_design,
                                    b.coil_SST_design)
-            self.boost_ref = RefSystem(b.ref_Q_design, b.ref_SST_design, b.refrigerant)
+            self.boost_ref = RefSystem(b.ref_Q_design, b.ref_SST_design, b.refrigerant, b.T_liquid_feed)
             self.boost_unit = CoilUnit(self.boost_coil, self.boost_ref, self.m_boost * s.air.cp, b.fan_power,
                                        b.SST_max, "boost", T_set=b.T_supply_setpoint)
         self._update_boost()
@@ -178,16 +187,20 @@ class Cell:
         for l in self.lanes:
             l.set_flow(self.m_dot_total / self.path.n_lanes)
 
+    def _shutoff_due(self, o) -> bool:
+        """o: Boost or LSC inputs (off_mode, off_time_h, off_core_T)."""
+        return (o.off_mode == "time" and self.t >= o.off_time_h * 3600.0 - 1e-6) or \
+            (o.off_mode == "core" and self.T_core_warmest <= o.off_core_T)
+
     def _update_boost(self):
-        """Switch the boost off (for good) once its shutoff condition is met."""
-        if not self.boost_on:
-            return
-        b = self.s.boost
-        if (b.off_mode == "time" and self.t >= b.off_time_h * 3600.0 - 1e-6) or \
-                (b.off_mode == "core" and self.T_core_warmest <= b.off_core_T):
+        """Switch the boost coil and LSC off (each for good) once its shutoff condition is met."""
+        if self.boost_on and self._shutoff_due(self.s.boost):
             self.boost_on = False
             self.t_boost_off = self.t
             self._apply_flow()
+        if self.lsc_on and self._shutoff_due(self.s.lsc):
+            self.lsc_on = False
+            self.t_lsc_off = self.t
 
     @property
     def T_core_warmest(self) -> float:
@@ -210,7 +223,7 @@ class Cell:
             Ts = self.s.cooling.fixed_supply_T
             Tr = a + b * Ts
             return Balance(float("nan"), Ts, Tr, self.C_air * (Tr - Ts), "fixed supply", Ts, 0.0)
-        units = [self.main_unit] + ([self.boost_unit] if self.boost_on else [])
+        units = [self.main_unit_lsc if self.lsc_on else self.main_unit] + ([self.boost_unit] if self.boost_on else [])
         return solve_parallel(a, b, units)
 
     @property

@@ -30,7 +30,7 @@ from blastfreezer import (PACKAGING_PRESETS, Air, CellSpec, Packaging, PalletLoa
 from blastfreezer import config_file
 from blastfreezer import units as U
 from blastfreezer.cell import Cell
-from blastfreezer.config import REFRIGERANT_CHOICES, Boost, Cooling, coil_airflow, coil_return
+from blastfreezer.config import LSC, REFRIGERANT_CHOICES, Boost, Cooling, coil_airflow, coil_return
 from blastfreezer.pallet import air_density
 from blastfreezer.refrigeration import Coil, RefSystem, design_return_balance
 from blastfreezer.foods import CUSTOM, DEFAULT_FOOD, FOODS, product_kwargs
@@ -45,6 +45,11 @@ D = Scenario()
 ss = st.session_state
 DEFAULT_UNITS = U.IP
 ss.setdefault("units", DEFAULT_UNITS)          # before any widget; the Units radio (Model tab) owns it
+# Selection widgets in Boost-tab sections that can be hidden (unchecked). Streamlit drops a widget's state
+# when it is not drawn; re-assigning it here keeps the choice (and keeps it in saved configurations).
+for _k in ("w::b_refrigerant", "w::b_coil_driver", "w::b_off_mode", "w::l_off_mode"):
+    if _k in ss:
+        ss[_k] = ss[_k]
 
 
 # ---------------------------------------------------------- unit helpers ----
@@ -237,8 +242,9 @@ def cell_tab(airflow: float, boost_airflow: float) -> CellSpec:
         axis_n = {"left": n_wide, "right": n_wide, "bottom": n_high, "top": n_high}[inlet]
         n_lanes = n_deep * n_wide * n_high // axis_n
         dec = 2 if units() == U.SI else 0
-        st.caption(f"Airflow {cv('flow', airflow):,.{dec}f} {ul('flow')} (Cooling tab), plus "
-                   f"{cv('flow', boost_airflow):,.{dec}f} {ul('flow')} while the boost runs (Boost tab) · "
+        plus = (f", plus {cv('flow', boost_airflow):,.{dec}f} {ul('flow')} while the boost coil runs (Boost tab)"
+                if boost_airflow > 0 else "")
+        st.caption(f"Airflow {cv('flow', airflow):,.{dec}f} {ul('flow')} (Cooling tab){plus} · "
                    f"{n_lanes} lanes × {axis_n} pallets in series · "
                    f"{cv('flow', airflow / n_lanes):,.{dec}f} {ul('flow')} per lane without boost")
     return CellSpec(n_deep, n_wide, n_high, inlet)
@@ -290,15 +296,38 @@ HELP = {
     "ref_Q": (
         "Refrigeration capacity available to this coil at the refrigeration design SST (compressor cut "
         "sheet or plant allocation). The compressor is treated as fixed displacement: the suction volume "
-        "flow V = Q / (ρ_vapor · h_fg) at the design SST is held constant, so capacity at any other SST "
-        "scales with vapor density × latent heat. Higher SST → denser suction gas → more capacity."),
+        "flow V = Q / (ρ_vapor · (h_vapor − h_feed)) at the design SST is held constant, so capacity at any "
+        "other SST scales with vapor density × refrigeration effect. Higher SST → denser suction gas → more "
+        "capacity."),
     "ref_SST": (
         "Suction temperature at which the design refrigeration power is rated. Independent of the coil "
         "design SST, so cut sheets from different suppliers can be combined."),
     "refrigerant": (
-        "Sets how capacity changes with SST, using vapor density and latent heat from CoolProp. Liquid is "
-        "assumed to reach the coil saturated at SST (recirculated / low-pressure receiver). CO2 cannot go "
+        "Sets how capacity changes with SST, using vapor density and enthalpies from CoolProp. CO2 cannot go "
         "below its triple point (−69.8 °F / −56.6 °C)."),
+    "T_feed": (
+        "Temperature of the liquid entering the expansion valve (treated as saturated liquid). It expands "
+        "at constant enthalpy to SST; part of it flashes to vapor, and the compressor has to carry that "
+        "flash gas too. Refrigeration effect per kg of suction gas = h_vapor(SST) − h_liquid(feed). The "
+        "design refrigeration power is unchanged; a warmer feed means more flash gas and a larger "
+        "compressor displacement to deliver it."),
+    "use_boost": (
+        "A second coil with its own fans and refrigeration system, in parallel with the main coil."),
+    "use_lsc": (
+        "Liquid subcooling: the main coil's feed liquid is cooled before its expansion valve (heat goes to "
+        "an outside sink), so less of it flashes and the same compressor flow carries more cooling. "
+        "Independent of the boost coil."),
+    "lsc_T": (
+        "Coldest the subcooler cools the main coil's feed liquid to. Below the main SST the liquid "
+        "reaches the coil subcooled and also absorbs sensible heat."),
+    "lsc_P": (
+        "Most heat the subcooler can take out of the feed liquid (kW thermal). LSC power = liquid mass "
+        "flow × enthalpy drop, up to this limit; it adds one for one to the main coil's capacity."),
+    "lsc_off": (
+        "When liquid subcooling switches off: never, at a set blasting time, or once the warmest pallet "
+        "reaches a core temperature. It stays off. While on, it only runs when the main compressor is "
+        "limited by its flow: it is trimmed to hold the main coil's supply air setpoint and is off while "
+        "SST is held at max SST."),
     "SST_max": (
         "Highest suction temperature the plant allows. Under heavy load (right after loading), a "
         "fixed-displacement compressor lets SST rise and its capacity climb; in a central plant, other "
@@ -370,16 +399,18 @@ def coil_ref_inputs(p: str, c) -> dict:
             refr = st.selectbox("Refrigerant", REFRIGERANT_CHOICES,
                                 index=REFRIGERANT_CHOICES.index(c.refrigerant), key=f"w::{p}refrigerant",
                                 help=HELP["refrigerant"])
+            T_feed = qw("number", "Liquid feed temp", p + "T_feed", "temp", c.T_liquid_feed, -60, 45,
+                        help=HELP["T_feed"])
     return dict(coil_Q_design=coil_Q, coil_T_supply_design=coil_Ts, coil_SST_design=coil_SST, airflow=airflow,
                 fan_specific_power=fan_spec, ref_Q_design=ref_Q, ref_SST_design=ref_SST, refrigerant=refr,
-                _Tr=Tr)
+                T_liquid_feed=T_feed, _Tr=Tr)
 
 
 def design_caption(v: dict):
     """Coil UA, displacement and the coil-vs-refrigeration meeting point at the design return air."""
     try:
         coil = Coil(v["coil_Q_design"], v["coil_T_supply_design"], v["_Tr"], v["coil_SST_design"])
-        ref = RefSystem(v["ref_Q_design"], v["ref_SST_design"], v["refrigerant"])
+        ref = RefSystem(v["ref_Q_design"], v["ref_SST_design"], v["refrigerant"], v["T_liquid_feed"])
     except ValueError as e:
         st.error(str(e))
         return
@@ -388,9 +419,14 @@ def design_caption(v: dict):
     P = lambda w: f"{cv('power', w / 1000):,.1f} {ul('power')}"
     st.caption(f"Coil UA {cv('ua', coil.UA / 1000):,.{2 if units() == U.SI else 0}f} {ul('ua')} · "
                f"{v['refrigerant']} compressor displacement "
-               f"{cv('flow', ref.displacement):,.{3 if units() == U.SI else 0}f} {ul('flow')} · at the design "
+               f"{cv('flow', ref.displacement):,.{3 if units() == U.SI else 0}f} {ul('flow')} "
+               f"({_flash_text(float(ref.flash_quality(ref.SST_design)))} at the design SST) · at the design "
                f"return air, coil and refrigeration meet at SST {T(bal.SST)}, supply air {T(bal.T_supply)}, "
                f"{P(bal.Q)} (before fan heat and controls).")
+
+
+def _flash_text(x: float) -> str:
+    return f"{x:.1%} flash gas" if x >= 0 else "no flash gas, feed liquid subcooled"
 
 
 def cooling_tab() -> Cooling:
@@ -411,11 +447,27 @@ def cooling_tab() -> Cooling:
 BOOST_OFF_LABEL = {"never": "Never", "time": "At a set time", "core": "When the warmest pallet core reaches"}
 
 
-def boost_tab() -> Boost:
+def shutoff_inputs(p: str, label: str, o, help: str) -> tuple[str, float, float]:
+    """Shutoff mode, time and core temperature (boost coil p="b_", LSC p="l_"); o supplies the defaults."""
+    mode = st.selectbox(label, list(BOOST_OFF_LABEL), key=f"w::{p}off_mode",
+                        index=list(BOOST_OFF_LABEL).index(o.off_mode),
+                        format_func=lambda m: BOOST_OFF_LABEL[m], help=help)
+    off_time = qw("slider", "Shut off at", p + "off_time", None, o.off_time_h, 0.5, 72, unit_label="h",
+                  step=0.5, format="%.1f") if mode == "time" else ss.get(f"si::{p}off_time", o.off_time_h)
+    off_T = qw("slider", "Shut off when the warmest core reaches", p + "off_T", "temp", o.off_core_T,
+               -40, 10) if mode == "core" else ss.get(f"si::{p}off_T", o.off_core_T)
+    return mode, off_time, off_T
+
+
+def shutoff_text(mode: str, off_time: float, off_T: float) -> str:
+    return {"never": "runs for the whole blast", "time": f"shuts off at {off_time:.1f} h",
+            "core": f"shuts off when the warmest pallet core reaches {cv('temp', off_T):.1f} {ul('temp')}"}[mode]
+
+
+def boost_coil_inputs() -> Boost:
     b = D.boost
     st.caption("A second coil with its own fans and refrigeration system, in parallel with the main coil. "
-               "Return air splits between the coils and their outlets mix into the supply air. Every solve "
-               "runs twice, without and with the boost, to show how much it shortens the blast.")
+               "Return air splits between the coils and their outlets mix into the supply air.")
     v = coil_ref_inputs("b_", b)
     with st.expander("Controls"):
         c1, c2 = st.columns(2, gap="medium")
@@ -424,22 +476,73 @@ def boost_tab() -> Boost:
             T_set = qw("number", "Boost coil supply air setpoint", "b_T_sup_set", "temp", b.T_supply_setpoint,
                        -70, 0, help=HELP["T_set"])
         with c2:
-            mode = st.selectbox("Boost shutoff", list(BOOST_OFF_LABEL), key="w::b_off_mode",
-                                index=list(BOOST_OFF_LABEL).index(b.off_mode),
-                                format_func=lambda m: BOOST_OFF_LABEL[m], help=HELP["boost_off"])
-            off_time = qw("slider", "Shut off at", "b_off_time", None, b.off_time_h, 0.5, 72, unit_label="h",
-                          step=0.5, format="%.1f") if mode == "time" else ss.get("si::b_off_time", b.off_time_h)
-            off_T = qw("slider", "Shut off when the warmest core reaches", "b_off_T", "temp", b.off_core_T,
-                       -40, 10) if mode == "core" else ss.get("si::b_off_T", b.off_core_T)
+            mode, off_time, off_T = shutoff_inputs("b_", "Boost shutoff", b, HELP["boost_off"])
         st.caption("The boost and main coils hold their own supply air setpoints (main: Cooling tab → "
                    "Controls). The air entering the pallets is the mix of the two coil outlets.")
-    when = {"never": "runs for the whole blast", "time": f"shuts off at {off_time:.1f} h",
-            "core": f"shuts off when the warmest pallet core reaches {cv('temp', off_T):.1f} {ul('temp')}"}[mode]
-    st.caption(f"**Boost {when}.**")
+    st.caption(f"**Boost coil {shutoff_text(mode, off_time, off_T)}.**")
     design_caption(v)
     return Boost(**{k: x for k, x in v.items() if not k.startswith("_")}, SST_max=SST_max,
                  T_supply_setpoint=T_set, off_mode=mode,
                  off_time_h=off_time, off_core_T=off_T)
+
+
+def stored_boost() -> Boost:
+    """Boost coil inputs while its section is hidden: the last values entered (or the defaults)."""
+    b = D.boost
+    g = lambda k, d: ss.get(f"si::b_{k}", d)
+    return Boost(coil_Q_design=g("coil_Q", b.coil_Q_design), coil_T_supply_design=g("coil_Ts", b.coil_T_supply_design),
+                 coil_SST_design=g("coil_SST", b.coil_SST_design), airflow=g("coil_flow", b.airflow),
+                 fan_specific_power=g("fan_spec", b.fan_specific_power), ref_Q_design=g("ref_Q", b.ref_Q_design),
+                 ref_SST_design=g("ref_SST", b.ref_SST_design),
+                 refrigerant=ss.get("w::b_refrigerant", b.refrigerant), T_liquid_feed=g("T_feed", b.T_liquid_feed),
+                 SST_max=g("SST_max", b.SST_max), T_supply_setpoint=g("T_sup_set", b.T_supply_setpoint),
+                 off_mode=ss.get("w::b_off_mode", b.off_mode), off_time_h=g("off_time", b.off_time_h),
+                 off_core_T=g("off_T", b.off_core_T))
+
+
+def lsc_inputs() -> LSC:
+    d = D.lsc
+    st.caption("Cools the main coil's feed liquid before its expansion valve, so less of it flashes and the "
+               "main compressor's fixed flow carries more cooling. Runs only while the main compressor is "
+               "flow-limited, trimmed to hold the main coil's supply air setpoint (Cooling tab → Controls).")
+    c1, c2 = st.columns(2, gap="medium")
+    with c1:
+        T = qw("number", "LSC target temp", "l_T", "temp", d.T_target, -60, 40, help=HELP["lsc_T"])
+        P = qw("number", "Max LSC power", "l_P", "power", d.P_max, 0, 2_000_000, si_scale=1e-3,
+               help=HELP["lsc_P"])
+    with c2:
+        mode, off_time, off_T = shutoff_inputs("l_", "LSC shutoff", d, HELP["lsc_off"])
+    st.caption(f"**LSC {shutoff_text(mode, off_time, off_T)}.**")
+    return LSC(True, T, P, mode, off_time, off_T)
+
+
+def stored_lsc() -> LSC:
+    d = D.lsc
+    g = lambda k, x: ss.get(f"si::l_{k}", x)
+    return LSC(False, g("T", d.T_target), g("P", d.P_max), ss.get("w::l_off_mode", d.off_mode),
+               g("off_time", d.off_time_h), g("off_T", d.off_core_T))
+
+
+def boost_tab() -> tuple[Boost, LSC]:
+    st.caption("Ways to add cooling on top of the main coil. Every solve runs twice: without boost, and "
+               "with every boost checked here, to show how much they shorten the blast.")
+    c1, c2 = st.columns(2)
+    use_boost = c1.checkbox("Boost coil", True, key="w::use_boost", help=HELP["use_boost"])
+    use_lsc = c2.checkbox("Liquid subcooling (LSC)", False, key="w::use_lsc", help=HELP["use_lsc"])
+    if use_boost:
+        st.markdown("**Boost coil**")
+        boost = boost_coil_inputs()
+    else:
+        boost = stored_boost()
+    boost.enabled = use_boost
+    if use_lsc:
+        st.markdown("**Liquid subcooling**")
+        lsc = lsc_inputs()
+    else:
+        lsc = stored_lsc()
+    if not (use_boost or use_lsc):
+        st.info("No boost selected: the solver runs once, without boost.")
+    return boost, lsc
 
 
 def model_tab() -> tuple[SimSettings, float, float]:
@@ -476,7 +579,8 @@ CONFIG_OPTIONS = {          # allowed values of selection inputs in a loaded fil
     "w::pkg": list(PACKAGING_PRESETS), "w::geom": GEOMETRIES, "w::inlet": GUI_FACES,
     "w::refrigerant": REFRIGERANT_CHOICES, "w::b_refrigerant": REFRIGERANT_CHOICES,
     "w::coil_driver": DRIVERS + [None], "w::b_coil_driver": DRIVERS + [None],
-    "w::b_off_mode": list(BOOST_OFF_LABEL), "w::use_sp": [True, False],
+    "w::b_off_mode": list(BOOST_OFF_LABEL), "w::l_off_mode": list(BOOST_OFF_LABEL), "w::use_sp": [True, False],
+    "w::use_boost": [True, False], "w::use_lsc": [True, False],
 }
 
 
@@ -533,16 +637,17 @@ with left:
     with t_cool:
         cooling = cooling_tab()
     with t_boost:
-        boost = boost_tab()
+        boost, lsc = boost_tab()
     with t_cell:
-        cell = cell_tab(cooling.airflow, boost.airflow)
+        cell = cell_tab(cooling.airflow, boost.airflow if boost.enabled else 0.0)
     sim.T_start, sim.T_target = T0, Tt
     air = Air(htc, reduction, D.air.cp)
-    scenario = Scenario(product, pkg, load, air, cell, sim, cooling, boost)
+    scenario = Scenario(product, pkg, load, air, cell, sim, cooling, boost, lsc)
 
     if st.button("Run solver", type="primary", width="stretch"):
         try:
-            with st.spinner("Solving twice: without and with the boost coil…"):
+            with st.spinner("Solving twice: without and with boost…" if boost.enabled or lsc.enabled
+                            else "Solving…"):
                 off, on = simulate_pair(scenario)
             ss["res"], ss["res_scn"] = {"off": off, "on": on}, scenario.to_dict()
         except ValueError as e:
@@ -550,7 +655,7 @@ with left:
     config_section(scenario)
 
 res = ss.get("res")
-if res is not None and (not isinstance(res, dict) or "flow_m3s" not in res["on"].cell
+if res is not None and (not isinstance(res, dict) or "x_flash" not in res["on"].cell
                         or Scenario.from_dict(ss["res_scn"]).cell.inlet_face not in GUI_FACES):
     res = None                                    # solution from an older app version
 shown = Scenario.from_dict(ss["res_scn"]) if res is not None else scenario
@@ -568,9 +673,9 @@ with right:
         n_ser = {"bottom": c.n_high, "top": c.n_high, "left": c.n_wide, "right": c.n_wide}[c.inlet_face]
         T_frames, times = [[shown.sim.T_start] * n_ser], [0.0]
         T_sup, T_ret, SST, SST_b, on_frames = [None], [None], [None], [None], [True]
-        flows = [fmt_flow(shown.cooling.airflow + shown.boost.airflow)]
+        flows = [fmt_flow(shown.cooling.airflow + (shown.boost.airflow if shown.boost.enabled else 0.0))]
         try:                                  # load-in balance (boost running) as a preview
-            b0 = Cell(shown, boost=True).balance
+            b0 = Cell(shown, boost=shown.boost.enabled, lsc=shown.lsc.enabled).balance
             T_sup, T_ret, SST = [b0.T_supply], [b0.T_return], [b0.SST]
             SST_b = [b0.coils[1].SST] if len(b0.coils) > 1 else [None]
         except ValueError:
@@ -595,23 +700,38 @@ with right:
     else:
         s_off, s_on = summarize(res["off"], shown), summarize(res["on"], shown)
         t_off, t_on = s_off["cell_freeze_time_h"], s_on["cell_freeze_time_h"]
-        m = st.columns(3)
+        has_b, has_l = res["on"].info.get("boost", False), res["on"].info.get("lsc", False)
+        off_txt = lambda h: "Never" if h is None else fmt_h(h)
+        m = st.columns(2 + has_b + has_l)
         m[0].metric("Cell frozen with boost", fmt_h(t_on),
                     delta=None if None in (t_on, t_off) else f"{t_on - t_off:+.1f} h vs no boost",
                     delta_color="inverse", help="Warmest pallet core reaches the target.")
         m[1].metric("Cell frozen without boost", fmt_h(t_off))
-        m[2].metric("Boost switched off", "Never" if s_on["boost_off_h"] is None else fmt_h(s_on["boost_off_h"]))
+        if has_b:
+            m[2].metric("Boost coil switched off", off_txt(s_on["boost_off_h"]))
+        if has_l:
+            m[-1].metric("LSC switched off", off_txt(s_on["lsc_off_h"]))
         fmt_P = lambda kw: f"{cv('power', kw):,.1f} {ul('power')}"
         avg_help = ("Time average over the whole blast with boost, from load-in until the warmest pallet "
                     "reaches the target: energy ÷ blast time. Coil load, including that coil's fan heat.")
+        if has_l:
+            lq = st.columns(4)
+            lsc_avg_help = ("Time average of the liquid subcooling power over the whole blast with boost: "
+                            "energy ÷ blast time. Counts the time LSC is off or idle as zero.")
+            lq[0].metric("LSC, average", fmt_P(s_on["avg_lsc_kW"]), help=lsc_avg_help)
+            lq[1].metric("LSC, peak", fmt_P(s_on["peak_lsc_kW"]), help="Highest liquid subcooling power.")
+            lq[2].metric("LSC energy", f"{cv('energy', s_on['lsc_energy_kWh']):,.1f} {ul('energy')}",
+                         help="Heat taken out of the main coil's feed liquid over the whole blast (thermal).")
         q = st.columns(4)
-        q[0].metric("Boost cooling, average", fmt_P(s_on["avg_boost_kW"]),
-                    help=avg_help + " Counts the time after the boost shuts off as zero.")
-        q[1].metric("Boost cooling, peak", fmt_P(s_on["peak_boost_kW"]), help="Highest boost coil load.")
-        q[2].metric("Total cooling, average", fmt_P(s_on["avg_coil_kW"]),
+        if has_b:
+            q[0].metric("Boost cooling, average", fmt_P(s_on["avg_boost_kW"]),
+                        help=avg_help + " Counts the time after the boost shuts off as zero.")
+            q[1].metric("Boost cooling, peak", fmt_P(s_on["peak_boost_kW"]), help="Highest boost coil load.")
+        j = 2 if has_b else 0
+        q[j].metric("Total cooling, average", fmt_P(s_on["avg_coil_kW"]),
                     help=avg_help.replace("Coil load, including that coil's", "Main + boost coil load, including")
                     + f" Without boost: {fmt_P(s_off['avg_coil_kW'])}.")
-        q[3].metric("Total cooling, peak", fmt_P(s_on["peak_coil_kW"]),
+        q[j + 1].metric("Total cooling, peak", fmt_P(s_on["peak_coil_kW"]),
                     help=f"Highest main + boost coil load, including fan heat. Without boost: "
                          f"{fmt_P(s_off['peak_coil_kW'])}.")
         for name, sm in (("without", s_off), ("with", s_on)):
@@ -644,8 +764,9 @@ else:
                         width="stretch")
         st.caption("Areas: with boost, stacked to the total coil load (refrigeration load). Fan heat of the "
                    "main and boost coil fans at the bottom; the rest (the pallet load) split between the main "
-                   "and boost coils in proportion to their coil loads. Dashed line: total coil load without boost. Raw per-coil loads are in "
-                   "the cell history CSV.")
+                   "and boost coils in proportion to their coil loads. LSC: liquid subcooling power, part of "
+                   "the main coil's capacity, so it is taken out of the main coil band. Dashed line: total coil "
+                   "load without boost. Raw per-coil loads are in the cell history CSV.")
 
     with st.expander("Model details & data"):
         info = on.info
@@ -678,6 +799,9 @@ else:
                                         f"{info['coil_LMTD']:.2f} K"),
                 ("Main coil effectiveness", f"{info['coil_eps']:.3f}"),
                 ("Main compressor displacement", f"{cv('flow', info['ref_displacement_m3s']):,.3f} {ul('flow')}"),
+                ("Main flash gas at design SST", _flash_text(info["ref_flash_design"])),
+                ("Main flash gas range: no boost / boost",
+                 f"{Co.x_flash.min():.1%}–{Co.x_flash.max():.1%} / {Cn.x_flash.min():.1%}–{Cn.x_flash.max():.1%}"),
             ]
             if "boost_UA_W_K" in info:
                 rows += [
@@ -686,6 +810,7 @@ else:
                     ("Boost coil effectiveness", f"{info['boost_eps']:.3f}"),
                     ("Boost compressor displacement",
                      f"{cv('flow', info['boost_displacement_m3s']):,.3f} {ul('flow')}"),
+                    ("Boost flash gas at design SST", _flash_text(info["boost_flash_design"])),
                     ("Boost SST range", rng(Cn.SST_boost.dropna()) if Cn.SST_boost.notna().any() else "—"),
                 ]
             rows += [

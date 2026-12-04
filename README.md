@@ -79,9 +79,11 @@ tests/                  Verification vs. analytic conduction, Plank's equation, 
 **Cooling**
 - Coil: UA = design power / LMTD from the design supply, return and SST. At any condition the
   refrigerant side is isothermal at SST: Q = eps * m_dot cp * (T_return - SST).
-- Refrigeration: fixed compressor displacement sized at the design point; capacity at any SST =
-  displacement * rho_g(SST) * h_fg(SST) (CoolProp; NH3, CO2, R404A, R134a). Liquid is assumed
-  saturated at SST.
+- Refrigeration: liquid fed at the liquid feed temperature (default −5 °C, saturated liquid) expands
+  at constant enthalpy to SST; flash gas quality x = (h_feed − h_f) / h_fg, and the compressor
+  carries that flash gas too. Fixed compressor displacement sized at the design point; capacity at
+  any SST = displacement * rho_g(SST) * (h_g(SST) − h_feed) (CoolProp; NH3, CO2, R404A, R134a).
+  Liquid colder than SST gives x < 0 and its sensible heat adds to the refrigeration effect.
 - Coil airflow and design return air are linked by the design power (enter either one). Airflow
   is fixed during the blast.
 - Fans: specific power input (default 1 hp per 1000 CFM); all fan power is added to the air
@@ -104,6 +106,18 @@ tests/                  Verification vs. analytic conduction, Plank's equation, 
   entering the pallets is the capacity-weighted mix of the two outlets.
 - Shutoff: never, at a set time, or when the warmest pallet core reaches a temperature. Off means
   fans and refrigeration stop, so the cell drops back to the main airflow. It stays off.
+
+**Liquid subcooling (LSC)**
+- Checkboxes at the top of the Boost tab select the boost coil and/or LSC; the "with boost" run
+  uses every checked option, the "without boost" run none.
+- LSC cools the main coil's feed liquid toward a target temperature, up to a max thermal power:
+  P = m_dot * (h_feed − h_f(T_target)), capped. Lower feed enthalpy at the same compressor flow,
+  so the main coil gets Q_ref + P.
+- Control: LSC runs only while the main compressor is flow-limited. It is trimmed so the main coil
+  outlet sits at its supply setpoint, and is off while the coil is held at the setpoint without it or
+  SST is held at max SST. Shutoff as for the boost coil.
+- Outputs: LSC band in the Cooling plot (taken out of the main coil band), LSC average/peak power
+  and energy, flash gas fraction in the model details.
 
 ## Setup
 
