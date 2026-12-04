@@ -132,12 +132,18 @@ class Cooling:
     coil_SST_design: float = _F(-30.0)       # degC
     airflow: float = coil_airflow(32 * TON, _F(-20.0), _F(-12.0))  # m^3/s at supply temp (fixed)
     fan_specific_power: float = HP / (1000 * CFM)  # W per m^3/s (1 hp per 1000 CFM); heat goes to the air
-    ref_Q_design: float = 32 * TON         # W, refrigeration capacity at design SST
-    ref_SST_design: float = _F(-30.0)      # degC
+    # compressor: any rating point (sets the displacement only)
+    ref_Q_design: float = 32 * TON         # W, cooling at the rating point
+    ref_SST_design: float = _F(-30.0)      # degC, SST at the rating point (volumetric efficiency taken as flat
+                                           # over the lift range, so the rating SDT does not matter)
+    ref_T_feed_design: float = -5.0        # degC, liquid feed at the rating point
     refrigerant: str = "NH3"
+    # blast cooling refrigeration: conditions during the blast
     T_liquid_feed: float = -5.0            # degC, liquid entering the expansion valve (flash gas at expansion)
     SST_max: float = _F(-20.0)             # degC, plant holds suction at or below this
     T_supply_setpoint: float = _F(-30.0)   # degC, air leaving the main coil (after its fans) is held at or above this
+    n_cells: int = 1                       # blast cells on this compressor (each with its own coil and fans)
+    schedule: str = "even"                 # see SCHEDULES: when the other cells are loaded
     fixed_supply_T: float | None = None    # degC; if set, bypasses the coil (verification/comparison)
 
     @property
@@ -154,6 +160,7 @@ class Cooling:
         return self.fixed_supply_T if self.fixed_supply_T is not None else self.coil_T_supply_design
 
 
+SCHEDULES = ("even", "coincident")    # roughly evenly spaced starts / all cells loaded together
 BOOST_OFF_MODES = ("never", "time", "core")
 
 
@@ -175,8 +182,9 @@ class Boost:
     fan_specific_power: float = HP / (1000 * CFM)
     ref_Q_design: float = 32 * TON
     ref_SST_design: float = _F(-30.0)
+    ref_T_feed_design: float = -5.0
     refrigerant: str = "NH3"
-    T_liquid_feed: float = -5.0            # degC, liquid entering the boost expansion valve
+    T_liquid_feed: float = -5.0            # degC, liquid entering the boost expansion valve in the blast
     SST_max: float = _F(-20.0)
     T_supply_setpoint: float = _F(-30.0)   # degC, air leaving the boost coil (after its fans)
     enabled: bool = True                   # part of the "with boost" run

@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from blastfreezer import Scenario, simulate
-from blastfreezer.cell import Cell
+from blastfreezer.cell import Plant
 from blastfreezer.config import TON, _F
 from blastfreezer.refrigeration import (REFRIGERANTS, Coil, RefSystem, design_return_balance,
                                         solve_balance)
@@ -54,7 +54,7 @@ def test_balance_closes_all_three_heat_flows():
 
 def test_cell_return_matches_linear_prediction():
     s = Scenario()
-    cell = Cell(s)
+    cell = Plant(s)
     for _ in range(50):
         cell.step(cell.dt_stable)
         bal = cell.balance

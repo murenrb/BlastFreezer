@@ -79,11 +79,17 @@ tests/                  Verification vs. analytic conduction, Plank's equation, 
 **Cooling**
 - Coil: UA = design power / LMTD from the design supply, return and SST. At any condition the
   refrigerant side is isothermal at SST: Q = eps * m_dot cp * (T_return - SST).
-- Refrigeration: liquid fed at the liquid feed temperature (default −5 °C, saturated liquid) expands
+- Cooling tab sections: Coil and Compressor only size the equipment (any design / rating point);
+  Blast cooling refrigeration sets the conditions during the blast (liquid feed, air setpoint,
+  max SST).
+- Compressor: fixed displacement from any rating point (cooling, SST, liquid feed):
+  displacement = Q / (rho_g(SST) * (h_g(SST) − h_f(T_feed))). Volumetric
+  efficiency is taken as flat over the normal range of lift.
+- Blast: liquid fed at the blast liquid feed temperature (default −5 °C, saturated liquid) expands
   at constant enthalpy to SST; flash gas quality x = (h_feed − h_f) / h_fg, and the compressor
-  carries that flash gas too. Fixed compressor displacement sized at the design point; capacity at
-  any SST = displacement * rho_g(SST) * (h_g(SST) − h_feed) (CoolProp; NH3, CO2, R404A, R134a).
-  Liquid colder than SST gives x < 0 and its sensible heat adds to the refrigeration effect.
+  carries that flash gas too. Capacity at any SST = displacement * rho_g(SST) * (h_g(SST) − h_feed)
+  (CoolProp; NH3, CO2, R404A, R134a). Liquid colder than SST gives x < 0 and its sensible heat adds
+  to the refrigeration effect.
 - Coil airflow and design return air are linked by the design power (enter either one). Airflow
   is fixed during the blast.
 - Fans: specific power input (default 1 hp per 1000 CFM); all fan power is added to the air
@@ -106,6 +112,21 @@ tests/                  Verification vs. analytic conduction, Plank's equation, 
   entering the pallets is the capacity-weighted mix of the two outlets.
 - Shutoff: never, at a set time, or when the warmest pallet core reaches a temperature. Off means
   fans and refrigeration stop, so the cell drops back to the main airflow. It stays off.
+
+**Several cells per compressor**
+- Cooling tab → Blast cooling refrigeration: cells per compressor and the cell blasting schedule
+  (roughly evenly spaced, or coincident). Compressor inputs (main and boost) are for the whole
+  compressor; LSC max power is the total.
+- Every cell has its own lanes, coils and fans. All coils on a compressor share one suction SST;
+  a coil that would go below its air setpoint is throttled (evaporator held above suction).
+- Roughly evenly spaced: one extra run without boost, every cell loaded together, gives a blast
+  time T; cell k is first loaded at k × T / cells. The shown cell's first blast is a warm-up
+  (dropped): every cell reloads instantly when frozen (worst case). The shown cell's reload is the
+  reported 0 h; the run ends when it is frozen again, the others mid-blast. Coincident (or one
+  cell) needs no warm-up. Any list of start times works
+  in the solver (`simulate(s, starts_h=[...])`).
+- Times and temperatures are the shown cell's; cooling metrics and the Cooling plot sum every cell.
+  Boost shutoff is timed per cell from its own load-in; LSC shutoff from the shown cell's.
 
 **Liquid subcooling (LSC)**
 - Checkboxes at the top of the Boost tab select the boost coil and/or LSC; the "with boost" run

@@ -2,7 +2,7 @@
 
 import pytest
 
-from blastfreezer import Cell, Pallet, Scenario, air_path, simulate, summarize
+from blastfreezer import Plant, Pallet, Scenario, air_path, simulate, summarize
 from blastfreezer import units as U
 from blastfreezer.config import PACKAGING_PRESETS
 
@@ -58,7 +58,7 @@ def test_spacer_alignment_sets_htc():
 
 def test_air_warms_by_heat_removed_along_lane():
     s = _spacers(Scenario())
-    c = Cell(s)
+    c = Plant(s)
     lane = c.lanes[0]
     for _ in range(200):
         Q = lane.step(c.dt_stable)

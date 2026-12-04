@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from blastfreezer import Scenario, simulate, simulate_pair, summarize
-from blastfreezer.cell import Cell
+from blastfreezer.cell import Plant
 from blastfreezer.config import TON, _F
 from blastfreezer.refrigeration import Coil, CoilUnit, RefSystem, solve_balance, solve_parallel
 
@@ -135,7 +135,7 @@ def test_boost_speeds_up_the_blast_and_conserves_energy():
 
 def test_stable_step_follows_airflow():
     s = Scenario()
-    c0, c1 = Cell(s), Cell(s, boost=True)
+    c0, c1 = Plant(s), Plant(s, boost=True)
     assert c1.dt_stable <= c0.dt_stable
     assert c1.lanes[0].m_dot == pytest.approx(c0.lanes[0].m_dot * (1 + c1.m_boost / c1.m_main))
 

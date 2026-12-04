@@ -17,6 +17,10 @@ every lane and its outlet mixes with the main coil's; when it switches off the
 lanes drop back to the main airflow. Liquid subcooling (LSC) adds capacity to the
 main coil's refrigeration system until it switches off; it changes no airflow.
 
+Several cells can share the refrigeration (Plant): every cell has its own lanes,
+coils and fans, loaded at its own start time; the main and boost compressors are
+shared, each at one suction SST for all of its coils.
+
 Spacers: if the flow runs along the spacer channels, the surface HTC is used
 as given. If it runs across them (vertical flow, or horizontal flow across
 one-way channels), the HTC is reduced by `spacer_htc_reduction`:
@@ -29,7 +33,8 @@ from dataclasses import dataclass
 
 from .config import Scenario
 from .pallet import Pallet, air_density
-from .refrigeration import Balance, Coil, CoilUnit, RefSystem, Subcooler, solve_parallel
+from .refrigeration import (Balance, Coil, CoilUnit, Compressor, PlantBalance, PlantCell, RefSystem,
+                            Subcooler, solve_plant)
 
 # face -> (axis, axis label)
 FACE_AXIS = {"bottom": "height", "top": "height", "front": "depth", "back": "depth",
@@ -122,59 +127,28 @@ class Lane:
         return Q
 
 
-class Cell:
-    """Pallet lanes plus the coil/refrigeration loop that sets the supply air.
+class BlastCell:
+    """One blast cell: its pallet lanes and its own main coil (and boost coil) with fans.
 
-    Each step: with the pallet states frozen, cell return air is linear in supply
-    air; the coil + refrigeration balance (main coil, plus the boost coil while it
-    runs) is solved for SST and supply air; then every lane is stepped with that
-    supply air.
-
-    boost=True includes the boost coil from s.boost; lsc=True the liquid subcooling from
-    s.lsc on the main coil. Each starts on and switches off for good per its off_mode,
-    checked at the start of every step.
+    It is loaded at t_start (product at the load-in temperature); before that it is empty and off. It can
+    be reloaded (fresh product, instantly). Its boost coil switches off per s.boost.off_mode, timed from
+    this cell's own load-in, and comes back on at a reload.
     """
 
-    def __init__(self, s: Scenario, boost: bool = False, lsc: bool = False):
-        self.s = s
-        self.path = air_path(s)
-        self.lanes = [Lane(s, self.path, multiplicity=self.path.n_lanes)]
-        self.t = 0.0
-        c = s.cooling
-        self.fixed = c.fixed_supply_T is not None
-        self.m_main = self.path.m_dot_total
-        self.boost_enabled = boost and not self.fixed
-        self.boost_on = self.boost_enabled
-        self.t_boost_off = None                       # s, when the boost switched off
-        self.m_boost = air_density(s.boost.T_air_reference) * s.boost.airflow if self.boost_enabled else 0.0
-        self.lsc_enabled = lsc and not self.fixed
-        self.lsc_on = self.lsc_enabled
-        self.t_lsc_off = None                         # s, when LSC switched off
-        if not self.fixed:
-            self.coil = Coil(c.coil_Q_design, c.coil_T_supply_design, c.coil_T_return_design, c.coil_SST_design)
-            self.ref = RefSystem(c.ref_Q_design, c.ref_SST_design, c.refrigerant, c.T_liquid_feed)
-            self.main_unit = CoilUnit(self.coil, self.ref, self.m_main * s.air.cp, c.fan_power, c.SST_max, "main",
-                                      T_set=c.T_supply_setpoint)
-        if self.lsc_enabled:
-            self.main_unit_lsc = CoilUnit(self.coil, self.ref, self.m_main * s.air.cp, c.fan_power, c.SST_max,
-                                          "main", T_set=c.T_supply_setpoint,
-                                          lsc=Subcooler(s.lsc.T_target, s.lsc.P_max))
-        if self.boost_enabled:
-            b = s.boost
-            self.boost_coil = Coil(b.coil_Q_design, b.coil_T_supply_design, b.coil_T_return_design,
-                                   b.coil_SST_design)
-            self.boost_ref = RefSystem(b.ref_Q_design, b.ref_SST_design, b.refrigerant, b.T_liquid_feed)
-            self.boost_unit = CoilUnit(self.boost_coil, self.boost_ref, self.m_boost * s.air.cp, b.fan_power,
-                                       b.SST_max, "boost", T_set=b.T_supply_setpoint)
-        self._update_boost()
+    def __init__(self, s: Scenario, path: AirPath, t_start: float, m_main: float, m_boost: float,
+                 boost: bool, name: str):
+        self.s, self.name, self.t_start = s, name, t_start
+        self.path = path
+        self.lanes = [Lane(s, path, multiplicity=path.n_lanes)]
+        self.m_main, self.m_boost = m_main, m_boost
+        self.started = False
+        self.boost_enabled = boost
+        self.boost_on = boost
+        self.t_boost_off = None                   # s, plant time when its boost switched off
+        self.balance: Balance | None = None
+        self.Q = 0.0                              # W, pallet load of the last step
         self._apply_flow()
-        self.balance = self._solve_supply()
-        for l in self.lanes:
-            l.T_in = self.balance.T_supply
-            l.update_air()
-        self.Q = self.balance.Q - self.balance.Q_fan     # pallet load
 
-    # ---- boost ------------------------------------------------------------
     @property
     def m_dot_total(self) -> float:
         return self.m_main + (self.m_boost if self.boost_on else 0.0)
@@ -187,27 +161,24 @@ class Cell:
         for l in self.lanes:
             l.set_flow(self.m_dot_total / self.path.n_lanes)
 
-    def _shutoff_due(self, o) -> bool:
-        """o: Boost or LSC inputs (off_mode, off_time_h, off_core_T)."""
-        return (o.off_mode == "time" and self.t >= o.off_time_h * 3600.0 - 1e-6) or \
-            (o.off_mode == "core" and self.T_core_warmest <= o.off_core_T)
+    def reload(self, t: float):
+        """Instant reload at plant time t: fresh product at the load-in temperature, boost back on."""
+        self.lanes = [Lane(self.s, self.path, multiplicity=self.path.n_lanes)]
+        self.t_start, self.started = t, True
+        self.boost_on, self.t_boost_off = self.boost_enabled, None
+        self.Q = 0.0
+        self._apply_flow()
 
-    def _update_boost(self):
-        """Switch the boost coil and LSC off (each for good) once its shutoff condition is met."""
-        if self.boost_on and self._shutoff_due(self.s.boost):
+    def update(self, t: float):
+        """Load the cell at its start time; switch its boost off once due (time since its own load-in)."""
+        if not self.started and t >= self.t_start - 1e-6:
+            self.started = True
+        if self.started and self.boost_on and _shutoff_due(self.s.boost, t - self.t_start, self.T_core_warmest):
             self.boost_on = False
-            self.t_boost_off = self.t
+            self.t_boost_off = t
             self._apply_flow()
-        if self.lsc_on and self._shutoff_due(self.s.lsc):
-            self.lsc_on = False
-            self.t_lsc_off = self.t
 
-    @property
-    def T_core_warmest(self) -> float:
-        return max(p.T_core for p in self.pallets)
-
-    # ---- balance ----------------------------------------------------------
-    def _linear_return(self) -> tuple[float, float]:
+    def linear_return(self) -> tuple[float, float]:
         """Mixed cell return air T_r = a + b * T_supply."""
         w = sum(l.multiplicity * l.m_dot for l in self.lanes)
         a = b = 0.0
@@ -217,42 +188,231 @@ class Cell:
             b += l.multiplicity * l.m_dot * lb / w
         return a, b
 
-    def _solve_supply(self) -> Balance:
-        a, b = self._linear_return()
-        if self.fixed:
-            Ts = self.s.cooling.fixed_supply_T
-            Tr = a + b * Ts
-            return Balance(float("nan"), Ts, Tr, self.C_air * (Tr - Ts), "fixed supply", Ts, 0.0)
-        units = [self.main_unit_lsc if self.lsc_on else self.main_unit] + ([self.boost_unit] if self.boost_on else [])
-        return solve_parallel(a, b, units)
+    def set_supply(self, T_s: float, propagate: bool = False):
+        for l in self.lanes:
+            l.T_in = T_s
+            if propagate:
+                l.update_air()
+
+    def step(self, dt: float) -> float:
+        self.Q = sum(l.multiplicity * l.step(dt) for l in self.lanes)
+        return self.Q
 
     @property
     def pallets(self):
         return [p for l in self.lanes for p in l.pallets]
 
     @property
+    def T_core_warmest(self) -> float:
+        return max(p.T_core for p in self.pallets)
+
+    @property
     def dt_stable(self) -> float:
         return min(p.dt_stable for p in self.pallets)
 
-    def step(self, dt: float) -> float:
-        self._update_boost()
-        self.balance = self._solve_supply()
-        for l in self.lanes:
-            l.T_in = self.balance.T_supply
-        self.Q = sum(l.multiplicity * l.step(dt) for l in self.lanes)
-        self.t += dt
-        return self.Q
-
-    @property
-    def T_supply(self) -> float:
-        return self.balance.T_supply
-
     @property
     def T_air_out(self) -> float:
-        """Mixed outlet temperature (all lanes share m_dot today)."""
         w = sum(l.multiplicity * l.m_dot for l in self.lanes)
         return sum(l.multiplicity * l.m_dot * l.T_out for l in self.lanes) / w
 
     @property
     def all_frozen(self) -> bool:
         return all(p.t_frozen is not None for p in self.pallets)
+
+
+def _shutoff_due(o, t_since_start: float, T_core_warmest: float) -> bool:
+    """o: Boost or LSC inputs (off_mode, off_time_h, off_core_T)."""
+    return (o.off_mode == "time" and t_since_start >= o.off_time_h * 3600.0 - 1e-6) or \
+        (o.off_mode == "core" and T_core_warmest <= o.off_core_T)
+
+
+class Plant:
+    """Blast cells on shared refrigeration: the main cell (shown, loaded at 0 h) and the other cells on
+    the same compressors, each loaded at its own start time (s.cooling.n_cells cells; starts in hours
+    from the main cell's load-in, default all at 0).
+
+    Warm-up (needs_warmup: cells not all loaded together): every other cell reloads instantly whenever it
+    is frozen (worst case for the compressor). After the main cell's first blast, reload_main() reloads it
+    too; that moment (t0) is the zero of the reported blast, when the others are mid-blast.
+
+    Each step, with every cell's pallet states frozen, each cell's return air is linear in its supply
+    air; all running cells' coils are balanced against the shared main compressor (and the shared boost
+    compressor) at one suction SST each (refrigeration.solve_plant); then every running cell is stepped.
+
+    boost=True gives every cell its boost coil (s.boost) on one shared boost compressor; lsc=True puts the
+    liquid subcooling (s.lsc) on the main compressor. LSC switches off per s.lsc.off_mode, timed from the
+    main cell's load-in (back on when the main cell reloads).
+    """
+
+    def __init__(self, s: Scenario, boost: bool = False, lsc: bool = False, starts_h=None):
+        self.s = s
+        self.path = air_path(s)
+        c = s.cooling
+        n = max(1, int(c.n_cells))
+        starts_h = [0.0] * n if starts_h is None else list(starts_h)
+        if len(starts_h) != n or starts_h[0] != 0.0:
+            raise ValueError("Need one start time per cell, the main cell's at 0 h.")
+        self.starts_h = starts_h
+        self.needs_warmup = len(set(starts_h)) > 1
+        self.t = 0.0
+        self.t0 = 0.0                                 # s, zero of the reported blast (main cell's last load-in)
+        self.fixed = c.fixed_supply_T is not None
+        self.m_main = self.path.m_dot_total
+        self.boost_enabled = boost and not self.fixed
+        self.m_boost = air_density(s.boost.T_air_reference) * s.boost.airflow if self.boost_enabled else 0.0
+        self.lsc_enabled = lsc and not self.fixed
+        self.lsc_on = self.lsc_enabled
+        self.t_lsc_off = None                         # s, when LSC switched off
+        if not self.fixed:
+            self.coil = Coil(c.coil_Q_design, c.coil_T_supply_design, c.coil_T_return_design, c.coil_SST_design)
+            self.ref = RefSystem(c.ref_Q_design, c.ref_SST_design, c.refrigerant, c.T_liquid_feed, c.ref_T_feed_design)
+            self.main_unit = CoilUnit(self.coil, self.ref, self.m_main * s.air.cp, c.fan_power, c.SST_max, "main",
+                                      T_set=c.T_supply_setpoint)
+            self.main_comp = Compressor(self.ref, c.SST_max, None, "main")
+            if self.lsc_enabled:
+                self.main_comp_lsc = Compressor(self.ref, c.SST_max, Subcooler(s.lsc.T_target, s.lsc.P_max), "main")
+        if self.boost_enabled:
+            b = s.boost
+            self.boost_coil = Coil(b.coil_Q_design, b.coil_T_supply_design, b.coil_T_return_design,
+                                   b.coil_SST_design)
+            self.boost_ref = RefSystem(b.ref_Q_design, b.ref_SST_design, b.refrigerant, b.T_liquid_feed,
+                                       b.ref_T_feed_design)
+            self.boost_unit = CoilUnit(self.boost_coil, self.boost_ref, self.m_boost * s.air.cp, b.fan_power,
+                                       b.SST_max, "boost", T_set=b.T_supply_setpoint)
+            self.boost_comp = Compressor(self.boost_ref, b.SST_max, None, "boost")
+        self.cells = [BlastCell(s, self.path, h * 3600.0, self.m_main, self.m_boost, self.boost_enabled,
+                                f"C{k + 1}") for k, h in enumerate(starts_h)]
+        self.main = self.cells[0]
+        self._S = None
+        self._update()
+        self.plant = self._solve()
+        for cell in self.running:
+            cell.set_supply(cell.balance.T_supply, propagate=True)
+            cell.Q = cell.balance.Q - cell.balance.Q_fan
+
+    # ---- schedule -----------------------------------------------------------
+    @property
+    def running(self) -> list[BlastCell]:
+        return [c for c in self.cells if c.started]
+
+    def _update(self):
+        for cell in self.cells:
+            cell.update(self.t)
+        for cell in self.cells[1:]:                   # the other cells reload as soon as they are frozen
+            if cell.started and cell.all_frozen:
+                cell.reload(self.t)
+        if self.lsc_on and _shutoff_due(self.s.lsc, self.t - self.main.t_start, self.main.T_core_warmest):
+            self.lsc_on = False
+            self.t_lsc_off = self.t
+
+    def reload_main(self):
+        """Reload the main cell now; this becomes the zero of the reported blast."""
+        self.main.reload(self.t)
+        self.t0 = self.t
+        self.lsc_on, self.t_lsc_off = self.lsc_enabled, None
+        self._update()
+        self.plant = self._solve()
+        self.main.set_supply(self.main.balance.T_supply, propagate=True)
+        self.main.Q = self.main.balance.Q - self.main.balance.Q_fan
+
+    def phase_h(self) -> list[float]:
+        """Hours since each cell's last load-in (main cell first), at the current time."""
+        return [(self.t - c.t_start) / 3600.0 for c in self.cells]
+
+    # ---- balance ------------------------------------------------------------
+    def _solve(self) -> PlantBalance:
+        run = self.running
+        if self.fixed:
+            Ts = self.s.cooling.fixed_supply_T
+            for cell in run:
+                a, b = cell.linear_return()
+                Tr = a + b * Ts
+                cell.balance = Balance(float("nan"), Ts, Tr, cell.C_air * (Tr - Ts), "fixed supply", Ts, 0.0)
+            return PlantBalance(tuple(c.balance for c in run), ())
+        comps = [self.main_comp_lsc if self.lsc_on else self.main_comp] + \
+            ([self.boost_comp] if self.boost_enabled else [])
+        pcells = []
+        for cell in run:
+            a, b = cell.linear_return()
+            units, groups = [self.main_unit], [0]
+            if cell.boost_on:
+                units.append(self.boost_unit)
+                groups.append(1)
+            pcells.append(PlantCell(a, b, units, groups))
+        T_guess = [c.balance.T_return if c.balance is not None else None for c in run]
+        T_guess = None if any(x is None for x in T_guess) else T_guess
+        pb = solve_plant(pcells, comps, S_guess=self._S, T_guess=T_guess)
+        self._S = [st.SST if st is not None else None for st in pb.compressors]
+        for cell, bal in zip(run, pb.cells):
+            cell.balance = bal
+        return pb
+
+    def step(self, dt: float) -> float:
+        self._update()
+        self.plant = self._solve()
+        for cell in self.running:
+            cell.set_supply(cell.balance.T_supply)
+            cell.step(dt)
+        self.t += dt
+        return self.main.Q
+
+    # ---- plant totals -------------------------------------------------------
+    def compressor(self, name: str):
+        """CompressorState of "main" or "boost" in the last balance (None if not running)."""
+        for st in self.plant.compressors:
+            if st is not None and st.name == name:
+                return st
+        return None
+
+    # ---- the main cell (shown) ----------------------------------------------
+    @property
+    def lanes(self):
+        return self.main.lanes
+
+    @property
+    def balance(self) -> Balance:
+        return self.main.balance
+
+    @property
+    def Q(self) -> float:
+        return self.main.Q
+
+    @property
+    def C_air(self) -> float:
+        return self.main.C_air
+
+    @property
+    def m_dot_total(self) -> float:
+        return self.main.m_dot_total
+
+    @property
+    def boost_on(self) -> bool:
+        return self.main.boost_on
+
+    @property
+    def t_boost_off(self):
+        return self.main.t_boost_off
+
+    @property
+    def pallets(self):
+        return self.main.pallets
+
+    @property
+    def T_core_warmest(self) -> float:
+        return self.main.T_core_warmest
+
+    @property
+    def dt_stable(self) -> float:
+        return min(c.dt_stable for c in self.cells)
+
+    @property
+    def T_supply(self) -> float:
+        return self.main.balance.T_supply
+
+    @property
+    def T_air_out(self) -> float:
+        return self.main.T_air_out
+
+    @property
+    def all_frozen(self) -> bool:
+        return self.main.all_frozen

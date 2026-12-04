@@ -149,10 +149,10 @@ def test_time_series_figures_build():
     assert len(air_temperature_figure(off, None, cv, ul).data) == 2
     assert len(ref_temperature_figure(off, None, cv, ul).data) == 1
 
-    cool = cooling_figure(off, on, cv, ul, design_kW=100.0)
+    cool = cooling_figure(off, on, cv, ul)
     stacked = [t for t in cool.data if t.stackgroup]
     assert [t.legendgroup for t in stacked] == ["fan_main", "fan_boost", "main", "boost"]   # bottom to top
-    assert [t.line.dash for t in cool.data if not t.stackgroup] == ["dash"]   # total without boost
+    assert [t.line.dash for t in cool.data if not t.stackgroup] == ["dash", "dot"]   # no-boost load, capacity
 
 
 def test_cooling_bands_stack_to_total_load():
